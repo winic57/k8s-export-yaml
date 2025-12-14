@@ -2,9 +2,14 @@
 
 set -o pipefail
 
+# 设置默认字符集为 UTF-8
+export LANG=C.UTF-8
+export LC_ALL=C.UTF-8
+
 DRY_RUN=false
 NAMESPACE=""
 OUTPUT_DIR=""
+CHARSET="utf-8"
 
 BOLD=$(tput bold)
 GREEN=$(tput setaf 2)
@@ -18,12 +23,13 @@ RESET=$(tput sgr0)
 declare -A RESOURCE_COUNTS
 
 usage() {
-    echo "Usage: $0 [-n namespace] [-o output-dir] [--dry-run]"
+    echo "Usage: $0 [-n namespace] [-o output-dir] [--dry-run] [--charset charset]"
     echo
     echo "Options:"
     echo "  -n, --namespace    Target Kubernetes namespace (required)"
     echo "  -o, --output       Output directory for YAML files (default: ./<namespace>)"
     echo "  --dry-run          Preview mode without actual export"
+    echo "  --charset          Character set (utf-8 or ansi, default: utf-8)"
     exit 1
 }
 
@@ -80,7 +86,8 @@ export_resource_yaml() {
         return
     fi
     
-    local count=$(echo "${resources}" | wc -l)
+    local count
+    count=$(echo "${resources}" | wc -l)
     RESOURCE_COUNTS["${resource_type}"]=$count
     
     local full_output_dir="${OUTPUT_DIR}/${output_subdir}"
@@ -97,11 +104,21 @@ export_resource_yaml() {
             continue
         fi
         
-        if kubectl get "${full_resource_type}" "${resource}" -n "${NAMESPACE}" -o yaml 2>/dev/null | yq eval "${del_fields}" > "${output_file}"; then
-            true
+        if kubectl get "${full_resource_type}" "${resource}" -n "${NAMESPACE}" -o yaml 2>/dev/null | yq eval "${del_fields}" > "${output_file}.tmp"; then
+            if [ "${CHARSET}" = "ansi" ]; then
+                if command -v iconv > /dev/null 2>&1; then
+                    iconv -f UTF-8 -t GBK "${output_file}.tmp" > "${output_file}" 2>/dev/null || cp "${output_file}.tmp" "${output_file}"
+                    rm -f "${output_file}.tmp"
+                else
+                    mv "${output_file}.tmp" "${output_file}"
+                    log_warn "iconv not found, keeping UTF-8 encoding"
+                fi
+            else
+                mv "${output_file}.tmp" "${output_file}"
+            fi
         else
             log_warn "Failed to export ${resource_type}/${resource} - resource may have been deleted"
-            rm -f "${output_file}"
+            rm -f "${output_file}" "${output_file}.tmp"
             ((RESOURCE_COUNTS["${resource_type}"]--))
         fi
     done
@@ -283,6 +300,99 @@ export_job_yaml() {
         )' "batch"
 }
 
+merge_yaml_in_folder() {
+    local folder=$1
+    local folder_name
+    folder_name=$(basename "${folder}")
+    
+    if [ ! -d "${folder}" ]; then
+        return
+    fi
+    
+    local yaml_files
+    yaml_files=$(find "${folder}" -maxdepth 1 -name "*.yaml" -type f ! -name "merged-*.yaml" 2>/dev/null)
+    
+    if [ -z "${yaml_files}" ]; then
+        log_info "跳过 ${folder_name}: 没有 YAML 文件"
+        return
+    fi
+    
+    local merged_file="${folder}/merged-${folder_name}.yaml"
+    log_step "合并 ${folder_name} 中的 YAML 文件..."
+    
+    if ${DRY_RUN}; then
+        log_info "[Dry Run] 将创建 ${merged_file}"
+        return
+    fi
+    
+    true > "${merged_file}"
+    
+    local first=true
+    echo "${yaml_files}" | while read -r yaml_file; do
+        if [ -f "${yaml_file}" ]; then
+            if [ "${first}" = true ]; then
+                cat "${yaml_file}" >> "${merged_file}"
+                first=false
+            else
+                echo "---" >> "${merged_file}"
+                cat "${yaml_file}" >> "${merged_file}"
+            fi
+        fi
+    done
+    
+    if [ "${CHARSET}" = "ansi" ]; then
+        if command -v iconv > /dev/null 2>&1; then
+            iconv -f UTF-8 -t GBK "${merged_file}" > "${merged_file}.tmp" 2>/dev/null || cp "${merged_file}" "${merged_file}.tmp"
+            mv "${merged_file}.tmp" "${merged_file}"
+        fi
+    fi
+    
+    log_success "已创建合并文件: ${merged_file}"
+}
+
+merge_all_yaml() {
+    log_step "创建全局合并 YAML 文件..."
+    
+    local all_merged_file="${OUTPUT_DIR}/all-resources-merged.yaml"
+    
+    if ${DRY_RUN}; then
+        log_info "[Dry Run] 将创建 ${all_merged_file}"
+        return
+    fi
+    
+    true > "${all_merged_file}"
+    
+    local yaml_files
+    yaml_files=$(find "${OUTPUT_DIR}" -name "*.yaml" -type f ! -name "all-resources-merged.yaml" ! -name "merged-*.yaml" 2>/dev/null | sort)
+    
+    if [ -z "${yaml_files}" ]; then
+        log_warn "没有找到需要合并的 YAML 文件"
+        return
+    fi
+    
+    local first=true
+    echo "${yaml_files}" | while read -r yaml_file; do
+        if [ -f "${yaml_file}" ]; then
+            if [ "${first}" = true ]; then
+                cat "${yaml_file}" >> "${all_merged_file}"
+                first=false
+            else
+                echo "---" >> "${all_merged_file}"
+                cat "${yaml_file}" >> "${all_merged_file}"
+            fi
+        fi
+    done
+    
+    if [ "${CHARSET}" = "ansi" ]; then
+        if command -v iconv > /dev/null 2>&1; then
+            iconv -f UTF-8 -t GBK "${all_merged_file}" > "${all_merged_file}.tmp" 2>/dev/null || cp "${all_merged_file}" "${all_merged_file}.tmp"
+            mv "${all_merged_file}.tmp" "${all_merged_file}"
+        fi
+    fi
+    
+    log_success "已创建全局合并文件: ${all_merged_file}"
+}
+
 while [[ $# -gt 0 ]]; do
     case $1 in
         -n|--namespace)
@@ -297,6 +407,11 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dry-run)
             DRY_RUN=true
+            shift
+            ;;
+        --charset)
+            shift
+            CHARSET=$1
             shift
             ;;
         -h|--help)
@@ -334,12 +449,24 @@ export_job_yaml
 
 log_success "All resources exported from namespace ${NAMESPACE}"
 echo
-printf "${BOLD}Resource Statistics:${RESET}\n"
+printf "%sResource Statistics:%s\n" "${BOLD}" "${RESET}"
 for resource_type in "${!RESOURCE_COUNTS[@]}"; do
-    printf "  %-15s ${BLUE}%d${RESET}\n" "${resource_type}:" "${RESOURCE_COUNTS[$resource_type]}"
+    printf "  %-15s %s%d%s\n" "${resource_type}:" "${BLUE}" "${RESOURCE_COUNTS[$resource_type]}" "${RESET}"
 done
 echo
-printf "${BOLD}${GREEN}✔${RESET} ${BOLD}Export complete${RESET}\n"
-printf "  Namespace: ${BLUE}%s${RESET}\n" "${NAMESPACE}"
-printf "  Directory: ${BLUE}%s${RESET}\n" "${OUTPUT_DIR}"
+
+echo
+log_step "合并各文件夹的 YAML 文件..."
+for subdir in deployment service ingress configmap secret pv pvc storageclass daemonset statefulset job; do
+    merge_yaml_in_folder "${OUTPUT_DIR}/${subdir}"
+done
+echo
+
+merge_all_yaml
+echo
+
+printf "%s%s✔%s %sExport complete%s\n" "${BOLD}" "${GREEN}" "${RESET}" "${BOLD}" "${RESET}"
+printf "  Namespace: %s%s%s\n" "${BLUE}" "${NAMESPACE}" "${RESET}"
+printf "  Directory: %s%s%s\n" "${BLUE}" "${OUTPUT_DIR}" "${RESET}"
+printf "  Charset:   %s%s%s\n" "${BLUE}" "${CHARSET}" "${RESET}"
 echo

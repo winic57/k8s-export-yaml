@@ -24,6 +24,9 @@ A convenient CLI tool for exporting all Kubernetes resources configurations from
 - 🧹 Auto cleanup of runtime data in YAML (uid, resourceVersion, etc.)
 - 📊 Resource export statistics
 - 🔍 Dry-run mode support for preview
+- 🌐 UTF-8 and ANSI character set support
+- 📦 Automatic YAML merging per resource folder
+- 🔗 Global merged YAML file for all resources
 
 ## 📋 Prerequisites
 
@@ -51,12 +54,13 @@ k8s-export-yaml -n your-namespace
 ### Options
 
 ```bash
-k8s-export-yaml [-n namespace] [-o output-dir] [--dry-run]
+k8s-export-yaml [-n namespace] [-o output-dir] [--dry-run] [--charset charset]
 
 Options:
   -n, --namespace    Target Kubernetes namespace (required)
   -o, --output       Output directory for YAML files (default: ./<namespace>)
   --dry-run          Preview mode without actual export
+  --charset          Character set (utf-8 or ansi, default: utf-8)
 ```
 
 ### Examples
@@ -75,6 +79,39 @@ Preview export without actual execution:
 ```bash
 k8s-export-yaml -n production --dry-run
 ```
+
+Export with ANSI (GBK) character set for Chinese Windows systems:
+```bash
+k8s-export-yaml -n production --charset ansi
+```
+
+### Output Structure
+
+After exporting, the directory structure will look like:
+
+```
+your-namespace/
+├── deployment/
+│   ├── app1.yaml
+│   ├── app2.yaml
+│   └── merged-deployment.yaml    # Merged file for all deployments
+├── service/
+│   ├── svc1.yaml
+│   ├── svc2.yaml
+│   └── merged-service.yaml       # Merged file for all services
+├── configmap/
+│   ├── config1.yaml
+│   └── merged-configmap.yaml     # Merged file for all configmaps
+├── ...
+└── all-resources-merged.yaml      # Global merged file for ALL resources
+```
+
+Each resource folder will contain:
+- Individual YAML files for each resource
+- A `merged-<resource-type>.yaml` file combining all resources in that folder (only created if the folder contains YAML files)
+
+The root directory will also contain:
+- `all-resources-merged.yaml` - A single file combining ALL exported resources from all folders
 
 ## 🤝 Contributing
 
